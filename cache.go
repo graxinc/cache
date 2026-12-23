@@ -21,13 +21,13 @@ type CacheValue[V any] struct {
 type CacheOptions[K, V any] struct {
 	Expiration time.Duration // Defaults to forever.
 	Evict      func(K, V)    // Might be called concurrently.
-	EvictSkip  func(K, V) bool
-	// With EvictSkip, a SetS during another evict frees its own size rather than immediately evicting its item.
-	EvictSkipSelfEvict bool
-	Capacity           int64                              // Defaults to 100.
-	RLock              bool                               // Whether to use an RLock when possible. Defaults to false.
-	MapCreator         func() maps.Map[K, *CacheValue[V]] // defaults to maps.Sync.
-	PolicyCreator      func() policy.Policy[K]            // defaults to policy.NewARC.
+	// Items it returns true for are not evicted. A SetS makes room before inserting, and when
+	// nothing can be evicted its own item is evicted instead.
+	EvictSkip     func(K, V) bool
+	Capacity      int64                              // Defaults to 100.
+	RLock         bool                               // Whether to use an RLock when possible. Defaults to false.
+	MapCreator    func() maps.Map[K, *CacheValue[V]] // defaults to maps.Sync.
+	PolicyCreator func() policy.Policy[K]            // defaults to policy.NewARC.
 }
 
 type locker interface {
@@ -55,7 +55,6 @@ type Cache[K, V any] struct {
 	evictBool       atomic.Bool
 	evict           func(K, V)
 	evictSkip       func(K, V) bool // might be nil
-	selfEvict       bool
 	items           maps.Map[K, *CacheValue[V]]
 	policy          policy.Policy[K]
 
@@ -103,7 +102,6 @@ func NewCache[K comparable, V any](o CacheOptions[K, V]) *Cache[K, V] {
 		expirationEpoch: time.Now(),
 		evict:           o.Evict,
 		evictSkip:       o.EvictSkip,
-		selfEvict:       o.EvictSkipSelfEvict,
 		items:           o.MapCreator(),
 		policy:          o.PolicyCreator(),
 		policyMu:        policyMu,
@@ -204,18 +202,15 @@ func (a *Cache[K, V]) evicts() (noSpace bool) {
 	return a.evictsToCap()
 }
 
-// For evictSkip callers, which evict before inserting. With selfEvict, when
-// another evict is running, frees at least size itself rather than immediately
-// evicting the item, so inserts can't outpace eviction.
+// Makes room for size before an evictSkip insert. noSpace when nothing else can be evicted.
 func (a *Cache[K, V]) evictsFor(size uint32) (noSpace bool) {
-	if !a.selfEvict {
-		return a.evicts()
-	}
 	if !a.evictBool.Swap(true) { // old was false, no other evict loop running so run it here
 		defer a.evictBool.Store(false)
 		return a.evictsToCap()
 	}
 
+	// Another evict loop is running. Free at least size here rather than skipping the
+	// insert, so inserts can't outpace eviction.
 	var freed uint32
 	for freed < size && a.size.Load() >= a.cap.Load() {
 		n, noSpace := a.evictSingle()
@@ -307,7 +302,7 @@ func (a *Cache[K, V]) Stats() map[string]any {
 
 	return map[string]any{
 		"policy":             a.policy.Stats(),
-		"setImmediateEvicts": a.setImmediateEvicts.Load(), // evictSkip SetS items evicted instead of inserted, including while another evict ran
+		"setImmediateEvicts": a.setImmediateEvicts.Load(), // evictSkip SetS items evicted instead of inserted, since nothing else could be evicted
 		"setSelfEvicts":      a.setSelfEvicts.Load(),      // evictions by SetS callers while another evict ran
 	}
 }

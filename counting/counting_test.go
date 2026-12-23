@@ -270,7 +270,7 @@ func TestCache_evictSkip(t *testing.T) {
 		evicts = append(evicts, k)
 		release()
 	}
-	o := counting.CacheOptions[int, *releaseVal]{Capacity: 5, Evict: evict, EvictSkip: true}
+	o := counting.CacheOptions[int, *releaseVal]{Capacity: 5, Evict: evict}
 	c := counting.NewCache(o)
 
 	vals := make(map[int]*releaseVal)
@@ -351,7 +351,7 @@ func TestCache_evictSkip(t *testing.T) {
 func TestCache_evictSkip_noSpace(t *testing.T) {
 	t.Parallel()
 
-	o := counting.CacheOptions[int, *releaseVal]{Capacity: 1, EvictSkip: true}
+	o := counting.CacheOptions[int, *releaseVal]{Capacity: 1}
 	c := counting.NewCache(o)
 
 	v1 := &releaseVal{}
