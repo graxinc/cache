@@ -4,6 +4,8 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/graxinc/cache/counting"
 )
@@ -369,6 +371,48 @@ func TestCache_evictSkip_noSpace(t *testing.T) {
 	if r := v2.releases(); r != 1 {
 		t.Fatal(r)
 	}
+}
+
+func TestCache_idle(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		o := counting.CacheOptions[int, *releaseVal]{Capacity: 4, IdleHalfLife: time.Minute, IdleInterval: time.Minute}
+		c := counting.NewCache(o)
+
+		vals := make([]*releaseVal, 4)
+		for i := range vals {
+			vals[i] = &releaseVal{}
+			c.Set(i, vals[i]).Release()
+		}
+		h, ok := c.Get(0) // held, so skipped
+		if !ok {
+			t.Fatal("missing")
+		}
+
+		time.Sleep(24 * time.Hour)
+		if l := c.Len(); l != 1 {
+			t.Fatal(l)
+		}
+		for i, v := range vals {
+			want := 1
+			if i == 0 {
+				want = 0
+			}
+			if r := v.releases(); r != want {
+				t.Fatal(i, r)
+			}
+		}
+
+		h.Release()
+		time.Sleep(24 * time.Hour)
+		if l := c.Len(); l != 0 {
+			t.Fatal(l)
+		}
+		if r := vals[0].releases(); r != 1 {
+			t.Fatal(r)
+		}
+	})
 }
 
 type releaseVal struct {

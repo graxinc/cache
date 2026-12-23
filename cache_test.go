@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"maps"
 	"math/rand"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/graxinc/cache"
@@ -631,8 +633,285 @@ func TestCache_Stats(t *testing.T) {
 		},
 		"setImmediateEvicts": int64(0),
 		"setSelfEvicts":      int64(0),
+		"idleShrinkEvicts":   int64(0),
+		"idleUsedFraction":   float64(0),
 	}
 	diffFatal(t, want, got)
+}
+
+func TestCache_idle_stats(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+			Capacity:     100,
+			IdleHalfLife: time.Minute,
+			IdleInterval: time.Minute,
+			IdleMinSize:  50,
+		})
+		check := func(evicts int64, usedFraction float64) {
+			t.Helper()
+			stats := a.Stats()
+			got := map[string]any{"evicts": stats["idleShrinkEvicts"], "usedFraction": stats["idleUsedFraction"]}
+			diffFatal(t, map[string]any{"evicts": evicts, "usedFraction": usedFraction}, got)
+		}
+
+		for i := range 100 {
+			a.Set(i, struct{}{})
+		}
+		time.Sleep(30 * time.Second) // use lands between passes
+		check(0, 0)                  // no pass yet
+
+		time.Sleep(time.Minute)
+		check(0, 1) // the fill
+
+		time.Sleep(time.Minute)
+		check(25, 0) // quiet half-life above IdleMinSize
+
+		a.Get(99)
+		a.Get(98)
+		a.Get(97)
+		time.Sleep(time.Minute)
+		check(25, 0.04) // 3 of 75
+	})
+}
+
+func TestCache_idle_decay(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+			Capacity:     1000,
+			IdleHalfLife: 10 * time.Minute,
+			IdleInterval: 10 * time.Minute,
+			IdleMinSize:  200,
+		})
+		for i := range 1000 {
+			a.Set(i, struct{}{})
+		}
+
+		time.Sleep(10*time.Minute + time.Second) // the fill was use
+		checkSize(t, a, 1000, 1000)
+
+		time.Sleep(10 * time.Minute) // one quiet half-life
+		checkSize(t, a, 600, 600)
+
+		if c := a.Capacity(); c != 1000 {
+			t.Fatal(c)
+		}
+		for i := range 1000 { // regrows
+			a.Set(1000+i, struct{}{})
+		}
+		checkSize(t, a, 1000, 1000)
+	})
+}
+
+func TestCache_idle_hotSet(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+			Capacity:         1000,
+			IdleHalfLife:     30 * time.Minute,
+			IdleInterval:     time.Minute,
+			IdleUsedFraction: 0.05,
+		})
+		for i := range 1000 {
+			a.Set(i, struct{}{})
+		}
+		time.Sleep(30 * time.Second) // use lands between passes
+		interval := func() {
+			for k := range 10 {
+				a.Get(k)
+			}
+			time.Sleep(time.Minute)
+		}
+
+		for range 200 {
+			interval()
+		}
+		settled := a.Size()
+		if settled < 190 || settled > 200 { // hot / IdleUsedFraction = 10 / 0.05
+			t.Fatal(settled)
+		}
+
+		for range 100 {
+			interval()
+		}
+		if s := a.Size(); s != settled {
+			t.Fatal(settled, s)
+		}
+		for k := range 10 {
+			if _, ok := a.Peek(k); !ok {
+				t.Fatal("hot key evicted", k)
+			}
+		}
+	})
+}
+
+func TestCache_idle_use(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+			Capacity:         100,
+			IdleHalfLife:     time.Hour,
+			IdleInterval:     time.Minute,
+			IdleUsedFraction: 0.02, // with about 100 items, 2 distinct uses are busy and 1 is quiet
+		})
+		for i := range 100 {
+			a.Set(i, struct{}{})
+		}
+		time.Sleep(30 * time.Second) // use lands between passes
+		shrank := func() bool {      // by the pass that ends the interval
+			before := a.Size()
+			time.Sleep(time.Minute)
+			return a.Size() < before
+		}
+
+		if shrank() {
+			t.Fatal("new keys are use")
+		}
+
+		for range 50 {
+			a.Get(99)
+		}
+		if !shrank() {
+			t.Fatal("repeats are one use")
+		}
+
+		a.Get(98)
+		a.Promote(97)
+		if shrank() {
+			t.Fatal("Get and Promote are use")
+		}
+
+		a.Get(96)             // the one use
+		a.Set(95, struct{}{}) // replace
+		a.Peek(94)
+		a.Get(1000) // miss
+		a.Evict()
+		if !shrank() {
+			t.Fatal("a replace, Peek, miss or Evict was use")
+		}
+	})
+}
+
+func TestCache_idle_defaultInterval(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 1000, IdleHalfLife: 10 * time.Minute})
+		for i := range 1000 {
+			a.Set(i, struct{}{})
+		}
+
+		// The fill makes the first pass busy, so the second, at 2*IdleHalfLife/10, shrinks first.
+		time.Sleep(2*time.Minute - time.Second)
+		checkSize(t, a, 1000, 1000)
+		time.Sleep(2 * time.Second)
+		if s := a.Size(); s >= 1000 {
+			t.Fatal(s)
+		}
+
+		time.Sleep(time.Hour)
+		if s := a.Size(); s > 100 {
+			t.Fatal(s)
+		}
+	})
+}
+
+func TestCache_idle_disabled(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 10, IdleInterval: time.Minute})
+		for i := range 10 {
+			a.Set(i, struct{}{})
+		}
+		time.Sleep(24 * time.Hour)
+		checkSize(t, a, 10, 10)
+	})
+}
+
+func TestCache_idle_evictSkip(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		skip := func(k int, _ struct{}) bool { return k%2 == 0 }
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+			Capacity:     10,
+			EvictSkip:    skip,
+			IdleHalfLife: time.Minute,
+			IdleInterval: time.Minute,
+		})
+		for i := range 10 {
+			a.Set(i, struct{}{})
+		}
+
+		time.Sleep(24 * time.Hour) // passes keep returning once nothing can be evicted
+		checkKeys(t, a, 0, 2, 4, 6, 8)
+	})
+}
+
+func TestCache_idle_concurrent(t *testing.T) {
+	t.Parallel()
+
+	a := cache.NewCache(cache.CacheOptions[int, struct{}]{
+		Capacity:         100,
+		IdleHalfLife:     time.Millisecond,
+		IdleInterval:     time.Millisecond,
+		IdleUsedFraction: 0.5,
+	})
+
+	var users sync.WaitGroup
+	for seed := range 8 {
+		users.Go(func() {
+			rando := rand.New(rand.NewSource(int64(seed))) //nolint:gosec
+			for range 10_000 {
+				k := rando.Intn(200)
+				switch rando.Intn(4) {
+				case 0:
+					a.Set(k, struct{}{})
+				case 1:
+					a.Evict()
+				default:
+					a.Get(k)
+				}
+			}
+		})
+	}
+	users.Wait()
+
+	// quiet now, so passes drain it, which needs Len and Size to have stayed consistent.
+	for timeout := time.Now().Add(10 * time.Second); a.Len() > 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(timeout) {
+			t.Fatal("not drained", a.Len(), a.Size())
+		}
+	}
+	checkSize(t, a, 0, 0)
+	checkAll(t, a, nil)
+}
+
+func TestCache_idle_collectable(t *testing.T) {
+	t.Parallel()
+
+	cleaned := make(chan struct{})
+	func() {
+		a := cache.NewCache(cache.CacheOptions[int, struct{}]{IdleHalfLife: time.Hour})
+		a.Set(1, struct{}{})
+		runtime.AddCleanup(a, func(c chan struct{}) { close(c) }, cleaned)
+	}()
+
+	for range 100 {
+		runtime.GC()
+		select {
+		case <-cleaned:
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("not collected, the shrink timer holds the cache")
 }
 
 func BenchmarkCache_memory(b *testing.B) {
