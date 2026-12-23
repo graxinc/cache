@@ -298,6 +298,7 @@ func TestCache_Clear_evicts(t *testing.T) {
 	a.Clear()
 
 	diffFatal(t, []int{1, 2}, evicts, sprintSorter[int]())
+	checkSize(t, a, 0, 0)
 }
 
 func TestCache_Clear_random(t *testing.T) {
