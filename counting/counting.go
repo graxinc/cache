@@ -112,6 +112,12 @@ type CacheOptions[K any, V Releaser] struct {
 	MapCreator    func() maps.Map[K, *cache.CacheValue[*Node[V]]] // defaults to maps.Sync
 	PolicyCreator func() policy.Policy[K]                         // defaults to policy.NewARC
 	Evict         func(_ K, _ V, Release func())                  // Caller must Release, not V.Release.
+
+	// Idle shrinking, see cache.CacheOptions.
+	IdleHalfLife     time.Duration
+	IdleInterval     time.Duration
+	IdleMinSize      int64
+	IdleUsedFraction float64
 }
 
 func NewCache[K comparable, V Releaser](o CacheOptions[K, V]) Cache[K, V] {
@@ -131,12 +137,16 @@ func NewCache[K comparable, V Releaser](o CacheOptions[K, V]) Cache[K, V] {
 	}
 
 	c := cache.NewCache(cache.CacheOptions[K, *Node[V]]{
-		Expiration:    o.Expiration,
-		Evict:         evict,
-		Capacity:      o.Capacity,
-		MapCreator:    o.MapCreator,
-		PolicyCreator: o.PolicyCreator,
-		EvictSkip:     evictSkip,
+		Expiration:       o.Expiration,
+		Evict:            evict,
+		Capacity:         o.Capacity,
+		MapCreator:       o.MapCreator,
+		PolicyCreator:    o.PolicyCreator,
+		EvictSkip:        evictSkip,
+		IdleHalfLife:     o.IdleHalfLife,
+		IdleInterval:     o.IdleInterval,
+		IdleMinSize:      o.IdleMinSize,
+		IdleUsedFraction: o.IdleUsedFraction,
 	})
 	return Cache[K, V]{c}
 }

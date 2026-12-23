@@ -60,6 +60,31 @@ Usages that require another structure outside the cache (perhaps ordered lists) 
 
 `SetLargerCapacity` is available for cases when the cache is representing a value outside memory (such as the filesystem).
 
+### Idle shrinking
+
+A cache that is not being used can give back space, down to a floor, without changing its `Capacity`:
+
+```
+a := cache.NewCache(cache.CacheOptions[string, []byte]{
+    Capacity:         1 << 30,
+    IdleHalfLife:     30 * time.Minute, // quiet time for the Size above IdleMinSize to halve
+    IdleInterval:     5 * time.Minute,  // defaults to IdleHalfLife/10
+    IdleMinSize:      100 << 20,        // never shrink below this
+    IdleUsedFraction: 0.05,             // an interval is quiet when under 5% of Size was used in it
+})
+```
+
+Every `IdleInterval` the cache measures the distinct items used in that interval (Get promotions and new key Sets). When that is under `IdleUsedFraction` of `Size`, the coldest items are evicted so the excess above `IdleMinSize` decays with `IdleHalfLife`. Busy intervals pause the decay, and Sets grow the cache back up to `Capacity`.
+
+With a small hot set the cache settles near `max(IdleMinSize, hot / IdleUsedFraction)`, keeping the hot set plus the warmest of the rest. With the default `IdleUsedFraction` of 0 it only shrinks when nothing at all was used.
+
+Some guidance:
+- `IdleInterval` should be at least the reuse period of data you consider hot, since only use within an interval counts.
+- `IdleHalfLife` of 10x `IdleInterval` or more, as the default gives, keeps each interval's eviction small.
+- `IdleUsedFraction` above about 0.25 keeps little headroom over the hot set, so shifts in it cause misses.
+
+The interval timer holds only a weak reference, so the cache is still garbage collected normally.
+
 ## Design
 
 ### Cache
