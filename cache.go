@@ -270,6 +270,7 @@ func (a *Cache[K, V]) Clear() {
 
 	for k := range a.policy.Values() {
 		v := a.panicDelete(k)
+		a.length.Add(-1)
 		a.size.Add(-int64(v.size))
 		a.evict(k, v.v)
 	}
