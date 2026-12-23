@@ -99,6 +99,8 @@ func (h *handle[T]) Release() {
 // Similar to cache.Cache except values are Released when evicted, but only after all the
 // Handles of that value are released. This is useful when the value needs to track a reusable item
 // to know all callers are done with the value.
+// Values with unreleased Handles are not evicted, so they stay counted in Size. A SetS that finds
+// nothing else to evict is not cached, its value is Released once its Handle is.
 // Concurrent safe.
 type Cache[K comparable, V Releaser] struct {
 	cache *cache.Cache[K, *Node[V]]
@@ -110,9 +112,6 @@ type CacheOptions[K any, V Releaser] struct {
 	MapCreator    func() maps.Map[K, *cache.CacheValue[*Node[V]]] // defaults to maps.Sync
 	PolicyCreator func() policy.Policy[K]                         // defaults to policy.NewARC
 	Evict         func(_ K, _ V, Release func())                  // Caller must Release, not V.Release.
-	EvictSkip     bool
-	// With EvictSkip, a SetS during another evict frees its own size rather than immediately evicting its item.
-	EvictSkipSelfEvict bool
 }
 
 func NewCache[K comparable, V Releaser](o CacheOptions[K, V]) Cache[K, V] {
@@ -125,21 +124,19 @@ func NewCache[K comparable, V Releaser](o CacheOptions[K, V]) Cache[K, V] {
 		}
 	}
 
-	var evictSkip func(K, *Node[V]) bool
-	if o.EvictSkip {
-		evictSkip = func(k K, n *Node[V]) bool {
-			return n.Handles() > 0
-		}
+	// Skipping held values keeps their size counted, otherwise the cache would think it freed
+	// space that is still in use.
+	evictSkip := func(k K, n *Node[V]) bool {
+		return n.Handles() > 0
 	}
 
 	c := cache.NewCache(cache.CacheOptions[K, *Node[V]]{
-		Expiration:         o.Expiration,
-		Evict:              evict,
-		Capacity:           o.Capacity,
-		MapCreator:         o.MapCreator,
-		PolicyCreator:      o.PolicyCreator,
-		EvictSkip:          evictSkip,
-		EvictSkipSelfEvict: o.EvictSkipSelfEvict,
+		Expiration:    o.Expiration,
+		Evict:         evict,
+		Capacity:      o.Capacity,
+		MapCreator:    o.MapCreator,
+		PolicyCreator: o.PolicyCreator,
+		EvictSkip:     evictSkip,
 	})
 	return Cache[K, V]{c}
 }

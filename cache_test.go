@@ -426,11 +426,11 @@ func TestCache_growPastCapacity(t *testing.T) {
 	})
 }
 
-func TestCache_evictSkipSelfEvict_concurrentSetAtCapacity(t *testing.T) {
+func TestCache_evictSkip_concurrentSetAtCapacity(t *testing.T) {
 	t.Parallel()
 
 	never := func(int, struct{}) bool { return false }
-	a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 512, EvictSkip: never, EvictSkipSelfEvict: true})
+	a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 512, EvictSkip: never})
 	for i := range 1024 {
 		a.Set(-i-1, struct{}{})
 	}
@@ -468,23 +468,17 @@ func TestCache_evictSkipSelfEvict_concurrentSetAtCapacity(t *testing.T) {
 func TestCache_evictSkip_setImmediateEvicts(t *testing.T) {
 	t.Parallel()
 
-	for _, selfEvict := range []bool{false, true} {
-		t.Run(fmt.Sprintf("selfEvict=%v", selfEvict), func(t *testing.T) {
-			t.Parallel()
+	always := func(int, struct{}) bool { return true }
+	a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 1, EvictSkip: always})
 
-			always := func(int, struct{}) bool { return true }
-			a := cache.NewCache(cache.CacheOptions[int, struct{}]{Capacity: 1, EvictSkip: always, EvictSkipSelfEvict: selfEvict})
+	a.Set(1, struct{}{})
+	a.Set(2, struct{}{}) // 1 can't be evicted, so 2 is evicted immediately.
 
-			a.Set(1, struct{}{})
-			a.Set(2, struct{}{}) // 1 can't be evicted, so 2 is evicted immediately.
-
-			if _, ok := a.Peek(2); ok {
-				t.Fatal("2 should be evicted")
-			}
-			if d := a.Stats()["setImmediateEvicts"]; d != int64(1) {
-				t.Fatal(d)
-			}
-		})
+	if _, ok := a.Peek(2); ok {
+		t.Fatal("2 should be evicted")
+	}
+	if d := a.Stats()["setImmediateEvicts"]; d != int64(1) {
+		t.Fatal(d)
 	}
 }
 
